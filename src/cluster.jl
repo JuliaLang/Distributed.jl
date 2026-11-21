@@ -1550,7 +1550,7 @@ function process_opts(opts)
     # load processes from machine file
     if opts.machine_file != C_NULL
         # behind `invokelatest` to keep the SSH launch path out of `process_opts`'s precompile
-        invokelatest(addprocs, load_machine_file(unsafe_string(opts.machine_file)); exeflags=exeflags)
+        @invokelatest addprocs(load_machine_file(unsafe_string(opts.machine_file)); exeflags=exeflags)
     end
     return nothing
 end
