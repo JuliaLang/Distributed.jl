@@ -2219,6 +2219,8 @@ begin
             Core.eval(Base, :(exit() = nothing))
             # Hide the trace that `rmprocs()` will cause this worker to show
             redirect_stderr(devnull)
+            # The SIGQUIT is expected, do not dump core (RLIMIT_CORE == 4)
+            Sys.isunix() && ccall(:setrlimit, Cint, (Cint, Ref{NTuple{2,Int64}}), 4, (0, 0))
         end
         wait(rmprocs([w]))
     end
