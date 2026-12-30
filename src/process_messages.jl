@@ -140,6 +140,10 @@ function run_under_interrupt_scope(f)
     # workers scope it to remotely-submitted work.
     myid() == 1 && return f()
     tok = _interrupt_scope_enter()
+    request_tok = Base.CANCEL_TOKEN[]
+    if request_tok !== nothing
+        tok = Base.CancellationToken(Base.CancellationTokenSource(request_tok, tok))
+    end
     try
         return Base.ScopedValues.with(f, Base.CANCEL_TOKEN => tok)
     finally
@@ -185,6 +189,36 @@ function deliver_result(sock::IO, msg, oid, value)
         else
             remote_do(rmprocs, 1, wid)
         end
+    end
+end
+
+struct PendingCallFetch
+    task::Task
+    source::Base.CancellationTokenSource
+end
+
+const _pending_call_fetches_lock = ReentrantLock()
+const _pending_call_fetches = Dict{Int, Vector{PendingCallFetch}}()
+
+function register_pending_call_fetch(pid::Int, pending::PendingCallFetch)
+    @lock _pending_call_fetches_lock begin
+        push!(get!(_pending_call_fetches, pid, PendingCallFetch[]), pending)
+    end
+end
+
+function unregister_pending_call_fetch(pid::Int, task::Task)
+    @lock _pending_call_fetches_lock begin
+        pending = get(_pending_call_fetches, pid, nothing)
+        pending === nothing && return
+        filter!(p -> p.task !== task, pending)
+        isempty(pending) && delete!(_pending_call_fetches, pid)
+    end
+end
+
+function cancel_pending_call_fetches(pid::Int)
+    pending = @lock _pending_call_fetches_lock copy(get(_pending_call_fetches, pid, PendingCallFetch[]))
+    for p in pending
+        Base.cancel!(p.source)
     end
 end
 
@@ -287,7 +321,8 @@ function message_handler_loop(r_stream::IO, w_stream::IO, incoming::Bool)
             readbytes!(r_stream, boundary, length(MSG_BOUNDARY))
 
             # println("got msg: ", typeof(msg))
-            handle_msg(msg, header, r_stream, w_stream, version)
+            # Deregistration can remove the socket mapping before this message is handled.
+            handle_msg(msg, header, r_stream, w_stream, version, wpid)
         end
     catch e
         oldstate = W_UNKNOWN_STATE
@@ -367,20 +402,35 @@ end
 function handle_msg(msg::CallMsg{:call}, header, r_stream, w_stream, version)
     schedule_call(header.response_oid, ()->run_under_interrupt_scope(()->invokelatest(msg.f, msg.args...; msg.kwargs...)))
 end
-function handle_msg(msg::CallMsg{:call_fetch}, header, r_stream, w_stream, version)
-    errormonitor(@async begin
-        v = run_work_thunk(()->run_under_interrupt_scope(()->invokelatest(msg.f, msg.args...; msg.kwargs...)), false)
-        if isa(v, SyncTake)
-            try
-                deliver_result(w_stream, :call_fetch, header.notify_oid, v.v)
-            finally
-                unlock(v.rv.synctake::ReentrantLock)
+function handle_msg(msg, header, r_stream, w_stream, version, pid)
+    handle_msg(msg, header, r_stream, w_stream, version)
+end
+
+function handle_msg(msg::CallMsg{:call_fetch}, header, r_stream, w_stream, version, pid)
+    source = Base.CancellationTokenSource()
+    task = @task begin
+        try
+            v = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+                run_work_thunk(()->run_under_interrupt_scope(()->invokelatest(msg.f, msg.args...; msg.kwargs...)), false)
             end
-        else
-            deliver_result(w_stream, :call_fetch, header.notify_oid, v)
+            if isa(v, SyncTake)
+                try
+                    if !Base.iscancelled(source)
+                        deliver_result(w_stream, :call_fetch, header.notify_oid, v.v)
+                    end
+                finally
+                    unlock(v.rv.synctake::ReentrantLock)
+                end
+            elseif !Base.iscancelled(source)
+                    deliver_result(w_stream, :call_fetch, header.notify_oid, v)
+            end
+            nothing
+        finally
+            unregister_pending_call_fetch(pid, current_task())
         end
-        nothing
-    end)
+    end
+    register_pending_call_fetch(pid, PendingCallFetch(task, source))
+    errormonitor(schedule(task))
 end
 
 function handle_msg(msg::CallWaitMsg, header, r_stream, w_stream, version)

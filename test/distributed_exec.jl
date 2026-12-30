@@ -1429,6 +1429,52 @@ end
 # Workers start with `-q`, so their reports of precompilation are not relayed to the master
 @test remotecall_fetch(() -> Base.JLOptions().quiet, id_other) == 1
 
+# A worker removed while waiting in a RemoteChannel must not leave its owner-side
+# request alive to consume a later value.
+function pending_call_fetch(pid)
+    lock(Distributed._pending_call_fetches_lock)
+    try
+        return haskey(Distributed._pending_call_fetches, pid)
+    finally
+        unlock(Distributed._pending_call_fetches_lock)
+    end
+end
+let w = only(addprocs_with_testenv(1)), ch = RemoteChannel(() -> Channel{Int}(32), myid())
+    remote_do(take!, w, ch)
+    @test timedwait(() -> pending_call_fetch(w), 10) === :ok
+    rmprocs(w)
+    @test timedwait(() -> !pending_call_fetch(w), 10) === :ok
+    put!(ch, 42)
+    @test isready(ch)
+    @test take!(ch) == 42
+end
+
+let owner = only(addprocs_with_testenv(1)), requester = only(addprocs_with_testenv(1)),
+        ch = RemoteChannel(() -> Channel{Int}(32), owner)
+    remote_do(take!, requester, ch)
+    @test timedwait(() -> remotecall_fetch(owner) do
+        lock(Distributed._pending_call_fetches_lock)
+        try
+            haskey(Distributed._pending_call_fetches, requester)
+        finally
+            unlock(Distributed._pending_call_fetches_lock)
+        end
+    end, 10) === :ok
+    rmprocs(requester)
+    @test timedwait(() -> remotecall_fetch(owner) do
+        lock(Distributed._pending_call_fetches_lock)
+        try
+            !haskey(Distributed._pending_call_fetches, requester)
+        finally
+            unlock(Distributed._pending_call_fetches_lock)
+        end
+    end, 10) === :ok
+    put!(ch, 42)
+    @test isready(ch)
+    @test take!(ch) == 42
+    rmprocs(owner)
+end
+
 # Test the following addprocs error conditions
 # - invalid host name - github issue #20372
 # - julia exe exiting with an error
