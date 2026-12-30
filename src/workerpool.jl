@@ -324,10 +324,10 @@ mutable struct CachingPool <: AbstractWorkerPool
     workers::Set{Int}
 
     # Mapping between a tuple (worker_id, f) and a RemoteChannel
-    map_obj2ref::IdDict{Tuple{Int, Function}, RemoteChannel}
+    map_obj2ref::IdDict{Tuple{Int, Any}, RemoteChannel}
 
     function CachingPool()
-        wp = new(Channel{Int}(typemax(Int)), Set{Int}(), IdDict{Tuple{Int, Function}, RemoteChannel}())
+        wp = new(Channel{Int}(typemax(Int)), Set{Int}(), IdDict{Tuple{Int, Any}, RemoteChannel}())
         finalizer(clear!, wp)
         wp
     end
@@ -384,7 +384,7 @@ function clear!(pool::CachingPool)
 end
 
 exec_from_cache(rr::RemoteChannel, args...; kwargs...) = fetch(rr)(args...; kwargs...)
-function exec_from_cache(f_ref::Tuple{Function, RemoteChannel}, args...; kwargs...)
+function exec_from_cache(f_ref::Tuple{Any, RemoteChannel}, args...; kwargs...)
     put!(f_ref[2], f_ref[1])        # Cache locally
     f_ref[1](args...; kwargs...)
 end

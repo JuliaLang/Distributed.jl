@@ -906,6 +906,12 @@ wp = CachingPool(workers())
 @test fetch(remotecall(myid, wp)) in wp.workers
 @test_throws RemoteException fetch(remotecall(error, wp))
 
+@everywhere struct DistributedCallable
+    offset::Int
+end
+@everywhere (f::DistributedCallable)(x) = x + f.offset
+@test pmap(DistributedCallable(1), 1:3) == [2, 3, 4]
+
 clear!(wp)
 @test length(wp.map_obj2ref) == 0
 
